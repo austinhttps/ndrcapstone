@@ -11,6 +11,7 @@ encrypted network metadata features and behavioral ground-truth labels.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -85,11 +86,15 @@ def hash_ip(ip: str) -> str:
 
 
 def load_json_lines(path: Path) -> list[dict[str, Any]]:
-    """Load newline-delimited JSON (or a JSON array) from a log file."""
+    """Load newline-delimited JSON (or a JSON array) from a plain or .gz log file."""
     if not path.exists():
         raise FileNotFoundError(f"Log file not found: {path}")
 
-    text = path.read_text(encoding="utf-8").strip()
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            text = fh.read().strip()
+    else:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
     if not text:
         return []
 
@@ -134,6 +139,63 @@ def resolve_zeek_paths(zeek_path: Path, ssh_path: Path | None) -> tuple[Path, Pa
     ssh_candidates = [parent / "ssh.log", parent / "mock_ssh.log"]
     detected_ssh = next((p for p in ssh_candidates if p.exists()), None)
     return conn_file, detected_ssh
+
+
+def _dedupe_by_uid(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate Zeek records by uid while preserving order."""
+    seen: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    for rec in records:
+        uid = rec.get("uid")
+        key = str(uid) if uid else None
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        unique.append(rec)
+    return unique
+
+
+def load_zeek_records(
+    zeek_path: Path, ssh_path: Path | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load Zeek conn and ssh records from a single file or a directory (including .log.gz archives)."""
+    if zeek_path.is_dir():
+        conn_files = sorted(
+            p for p in zeek_path.rglob("*")
+            if p.is_file() and (
+                p.name == "mock_conn.log"
+                or p.name == "conn.log"
+                or (p.name.startswith("conn.") and (p.name.endswith(".log") or p.name.endswith(".log.gz")))
+            )
+        )
+        if not conn_files:
+            raise FileNotFoundError(f"No Zeek conn logs found in directory: {zeek_path}")
+        conn_records: list[dict[str, Any]] = []
+        for f in conn_files:
+            conn_records.extend(load_json_lines(f))
+
+        if ssh_path is not None:
+            ssh_files = [ssh_path]
+        else:
+            ssh_files = sorted(
+                p for p in zeek_path.rglob("*")
+                if p.is_file() and (
+                    p.name == "mock_ssh.log"
+                    or p.name == "ssh.log"
+                    or (p.name.startswith("ssh.") and (p.name.endswith(".log") or p.name.endswith(".log.gz")))
+                )
+            )
+        ssh_records: list[dict[str, Any]] = []
+        for f in ssh_files:
+            ssh_records.extend(load_json_lines(f))
+
+        return _dedupe_by_uid(conn_records), _dedupe_by_uid(ssh_records)
+
+    conn_file, ssh_file = resolve_zeek_paths(zeek_path, ssh_path)
+    conn_records = load_json_lines(conn_file)
+    ssh_records = load_json_lines(ssh_file) if ssh_file is not None else []
+    return conn_records, ssh_records
 
 
 def build_cowrie_sessions(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -341,11 +403,8 @@ def main() -> None:
     )
 
     args = parser.parse_args()
-    conn_file, ssh_file = resolve_zeek_paths(args.zeek, args.ssh)
-
     cowrie_events = load_json_lines(args.cowrie)
-    conn_records = load_json_lines(conn_file)
-    ssh_records = load_json_lines(ssh_file) if ssh_file is not None else []
+    conn_records, ssh_records = load_zeek_records(args.zeek, args.ssh)
 
     df = correlate_flows(
         cowrie_events=cowrie_events,

@@ -143,6 +143,29 @@ class TestCorrelateLogs(unittest.TestCase):
         self.assertEqual(labels["brute"], "Automated_BruteForce")
         self.assertEqual(labels["expl"], "Interactive_Exploiter")
 
+    def test_load_zeek_records_directory_and_gzip(self) -> None:
+        import gzip
+        import json
+        import tempfile
+        from correlate_logs import load_zeek_records
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "conn.log").write_text(
+                json.dumps({"uid": "u1", "id.orig_h": "1.1.1.1"}) + "\n",
+                encoding="utf-8",
+            )
+            with gzip.open(tmp_dir / "conn.19_00_00-20_00_00.log.gz", "wt", encoding="utf-8") as gz:
+                gz.write(json.dumps({"uid": "u2", "id.orig_h": "2.2.2.2"}) + "\n")
+                gz.write(json.dumps({"uid": "u1", "id.orig_h": "1.1.1.1"}) + "\n")
+            with gzip.open(tmp_dir / "ssh.19_00_00-20_00_00.log.gz", "wt", encoding="utf-8") as gz:
+                gz.write(json.dumps({"uid": "u2", "hassh": "abc123"}) + "\n")
+
+            conn_recs, ssh_recs = load_zeek_records(tmp_dir)
+            self.assertEqual({r["uid"] for r in conn_recs}, {"u1", "u2"})
+            self.assertEqual(len(conn_recs), 2)
+            self.assertEqual(len(ssh_recs), 1)
+
 
 class TestTrainClassifier(unittest.TestCase):
     def test_excludes_payload_and_raw_ip_columns(self) -> None:

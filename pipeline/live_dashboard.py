@@ -22,7 +22,7 @@ _PIPELINE_DIR = Path(__file__).resolve().parent
 if str(_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(_PIPELINE_DIR))
 
-from correlate_logs import correlate_flows, load_json_lines, resolve_zeek_paths  # noqa: E402
+from correlate_logs import correlate_flows, load_json_lines, load_zeek_records  # noqa: E402
 
 MITRE_TECHNIQUE_MAP = {
     "Scanner": "T1595 (Active Scanning)",
@@ -317,9 +317,10 @@ def build_dashboard_payload(cowrie_path: Path, zeek_path: Path, limit: int = 50)
     """Correlate current Cowrie and Zeek logs into a JSON-serializable dashboard payload."""
     cowrie_events = load_json_lines(cowrie_path) if cowrie_path.exists() else []
     if zeek_path.exists():
-        conn_file, ssh_file = resolve_zeek_paths(zeek_path, None)
-        conn_records = load_json_lines(conn_file)
-        ssh_records = load_json_lines(ssh_file) if ssh_file is not None else []
+        try:
+            conn_records, ssh_records = load_zeek_records(zeek_path, None)
+        except FileNotFoundError:
+            conn_records, ssh_records = [], []
     else:
         conn_records = []
         ssh_records = []
