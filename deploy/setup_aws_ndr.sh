@@ -53,6 +53,22 @@ fi
 log "Detected Ubuntu ${VERSION_ID} with primary interface: ${PRIMARY_IFACE}"
 
 # ------------------------------------------------------------------------------
+# 1b. Provision 2 GB Swap Safety Net (Protects 1 GB RAM t2/t3.micro Instances)
+# ------------------------------------------------------------------------------
+if ! swapon --show | grep -q '/swapfile'; then
+    if [[ ! -f /swapfile ]]; then
+        log "Creating 2G /swapfile to prevent OOM under Zeek/Cowrie traffic spikes..."
+        fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+        chmod 600 /swapfile
+        mkswap /swapfile >/dev/null
+    fi
+    swapon /swapfile
+fi
+if ! grep -q '^/swapfile ' /etc/fstab; then
+    echo '/swapfile none swap sw 0 0' >>/etc/fstab
+fi
+
+# ------------------------------------------------------------------------------
 # 2. System Packages & Dependencies
 # ------------------------------------------------------------------------------
 export DEBIAN_FRONTEND=noninteractive

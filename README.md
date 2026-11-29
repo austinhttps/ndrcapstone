@@ -115,6 +115,7 @@ NDR_INTERFACE=eth0 docker compose up -d
 - **Ubuntu 24.04 `ssh.socket` Handling:** `deploy/setup_aws_ndr.sh` disables `ssh.socket` if present and verifies `sshd` is actively listening on `22222` before applying NAT redirects, preventing administrative lockout.
 - **Fail-Fast HASSH Installation:** Both `setup_aws_ndr.sh` and `docker-compose.yml` run `zkg autoconfig` and `zkg install --force hassh` without suppressing errors so missing Zeek HASSH packages are caught immediately.
 - **Docker Volume Safety:** `docker-compose.yml` uses a named `cowrie_etc` volume rather than a host bind mount so Cowrie's default `/cowrie/cowrie-git/etc` configuration files are preserved on fresh clones.
+- **1 GB RAM EC2 Protection (2 GB Swap):** `deploy/setup_aws_ndr.sh` idempotently provisions a 2 GB `/swapfile` (persisted in `/etc/fstab`) so `t2.micro` / `t3.micro` instances do not OOM-kill Zeek or Cowrie during scan spikes.
 - **Zeek Sentinel Handling:** `pipeline/correlate_logs.py` safely coerces Zeek's `"-"` unset sentinel and `None` numeric fields to `0`/`0.0` instead of failing on `float("-")`/`int("-")`.
 
 ---
@@ -165,7 +166,9 @@ Generated outputs:
 
 ## Live Attack Telemetry Dashboard
 
-`pipeline/live_dashboard.py` provides an auto-refreshing (3s) dark-mode web dashboard displaying live attack counts, MITRE ATT&CK mappings, top HASSH client fingerprints, and recent correlated flows. It binds strictly to `127.0.0.1:8501` so it is never exposed to the public internet.
+`pipeline/live_dashboard.py` provides an auto-refreshing (3s) dark-mode web dashboard displaying live attack counts, MITRE ATT&CK mappings, top HASSH client fingerprints, and recent correlated flows.
+
+> **1 GB EC2 Resource Note:** Keep the EC2 instance strictly as a lightweight capture sensor (Cowrie + Zeek only). Do **not** run `live_dashboard.py` directly on a 1 GB RAM `t2.micro`/`t3.micro` host, as loading `pandas` and re-parsing growing logs can trigger OOM. Instead, sync logs to your local workstation and run the dashboard locally.
 
 ### Local Demo Mode (Synthetic Data)
 ```bash
@@ -173,16 +176,35 @@ python pipeline/live_dashboard.py --cowrie sample_data/mock_cowrie.json --zeek s
 ```
 Open `http://127.0.0.1:8501` in your browser.
 
-### Live EC2 Monitoring (via Secure SSH Tunnel)
-1. Forward port `8501` over your hardened administrative SSH connection (`22222`):
+### Live EC2 Monitoring (Zero Load on EC2)
+1. **Terminal 1 — Periodically sync logs from EC2 to `./raw_data/`** over hardened SSH port `22222`:
+   - **Windows PowerShell:**
+     ```powershell
+     mkdir raw_data -Force | Out-Null
+     while ($true) {
+       scp -i C:\path\to\key.pem -P 22222 `
+         ubuntu@<EC2_PUBLIC_IP>:/home/cowrie/cowrie/var/log/cowrie/cowrie.json `
+         ubuntu@<EC2_PUBLIC_IP>:/opt/zeek/logs/current/conn.log `
+         ubuntu@<EC2_PUBLIC_IP>:/opt/zeek/logs/current/ssh.log `
+         .\raw_data\
+       Start-Sleep -Seconds 15
+     }
+     ```
+   - **Linux / macOS / Git Bash:**
+     ```bash
+     mkdir -p raw_data
+     while true; do
+       scp -i /path/to/key.pem -P 22222 \
+         ubuntu@<EC2_PUBLIC_IP>:/home/cowrie/cowrie/var/log/cowrie/cowrie.json \
+         ubuntu@<EC2_PUBLIC_IP>:/opt/zeek/logs/current/conn.log \
+         ubuntu@<EC2_PUBLIC_IP>:/opt/zeek/logs/current/ssh.log \
+         ./raw_data/
+       sleep 15
+     done
+     ```
+2. **Terminal 2 — Run the dashboard locally** using your workstation's RAM/CPU:
    ```bash
-   ssh -i /path/to/key.pem -p 22222 -L 8501:127.0.0.1:8501 ubuntu@<EC2_PUBLIC_IP>
-   ```
-2. On the EC2 host (with `pandas` installed or inside a venv), start the dashboard pointing at the live sensor logs:
-   ```bash
-   python3 live_dashboard.py \
-     --cowrie /home/cowrie/cowrie/var/log/cowrie/cowrie.json \
-     --zeek /opt/zeek/logs/current/conn.log
+   python pipeline/live_dashboard.py --cowrie raw_data/cowrie.json --zeek raw_data/conn.log
    ```
 3. Open `http://127.0.0.1:8501` on your local workstation to watch live attacks arrive in real time.
 
