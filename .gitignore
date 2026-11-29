@@ -1,0 +1,35 @@
+# Python virtual environments & cache
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Pipeline outputs & generated artifacts
+output/
+
+# Raw captured logs (keep sample_data/ tracked)
+*.log
+*.log.gz
+cowrie.json*
+logs/
+raw_data/
+!sample_data/*.log
+
+# Cloud credentials & secrets
+*.pem
+*.key
+.env
+.env.*
+.aws/
+credentials.json
+*.tfstate
+*.tfstate.*
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

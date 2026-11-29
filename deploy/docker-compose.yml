@@ -1,0 +1,38 @@
+services:
+  cowrie:
+    image: cowrie/cowrie:latest
+    container_name: ndr-cowrie
+    restart: unless-stopped
+    ports:
+      # Expose honeypot SSH on host port 22 (admin SSH must be moved to 22222)
+      - "22:2222"
+    volumes:
+      - ./logs/cowrie:/cowrie/cowrie-git/var/log/cowrie
+      - cowrie_etc:/cowrie/cowrie-git/etc
+    environment:
+      - COWRIE_SSH_LISTEN_ENDPOINTS=tcp:2222:interface=0.0.0.0
+    security_opt:
+      - no-new-privileges:true
+
+  zeek:
+    image: zeek/zeek:latest
+    container_name: ndr-zeek
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ./zeek_local.zeek:/usr/local/zeek/share/zeek/site/local.zeek:ro
+      - ./logs/zeek:/logs
+    working_dir: /logs
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        zkg autoconfig --force
+        zkg install --force hassh
+        exec zeek -C -i $${NDR_INTERFACE:-eth0} local
+
+volumes:
+  cowrie_etc:
