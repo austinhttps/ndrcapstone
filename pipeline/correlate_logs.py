@@ -13,7 +13,10 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import ipaddress
 import json
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,9 @@ import pandas as pd
 OUTPUT_COLUMNS = [
     "uid",
     "src_ip_hash",
+    "country",
+    "city",
+    "asn",
     "timestamp",
     "duration",
     "orig_bytes",
@@ -83,6 +89,93 @@ def _safe_int(value: Any, default: int = 0) -> int:
 def hash_ip(ip: str) -> str:
     """Return deterministic SHA-256 hex digest of an IP address for anonymization."""
     return hashlib.sha256(ip.encode("utf-8")).hexdigest()
+
+
+DEFAULT_GEOIP_CACHE = Path("output/geoip_cache.json")
+
+
+def _load_geoip_cache(cache_path: Path) -> dict[str, dict[str, str]]:
+    if not cache_path.exists():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_geoip_cache(cache_path: Path, cache: dict[str, dict[str, str]]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def lookup_geoip_batch(
+    ips: list[str],
+    cache_path: Path = DEFAULT_GEOIP_CACHE,
+    timeout: float = 2.5,
+) -> dict[str, dict[str, str]]:
+    """Resolve country, city, and ASN for unique IPs, caching results by SHA-256 hash."""
+    cache = _load_geoip_cache(cache_path)
+    results: dict[str, dict[str, str]] = {}
+    to_query: list[str] = []
+
+    for ip in dict.fromkeys(ips):
+        ip_h = hash_ip(ip)
+        if ip_h in cache:
+            results[ip] = cache[ip_h]
+            continue
+        try:
+            addr = ipaddress.ip_address(ip)
+            if addr.is_private or addr.is_loopback or addr.is_reserved or addr.is_multicast:
+                info = {"country": "Private/Local", "city": "-", "asn": "Local"}
+                results[ip] = info
+                cache[ip_h] = info
+                continue
+        except ValueError:
+            info = {"country": "Unknown", "city": "-", "asn": "Unknown"}
+            results[ip] = info
+            continue
+        to_query.append(ip)
+
+    # Query ip-api.com in batches of up to 100 unique IPs
+    for i in range(0, len(to_query), 100):
+        batch = to_query[i : i + 100]
+        payload = json.dumps(
+            [{"query": ip, "fields": "status,country,countryCode,city,as,query"} for ip in batch]
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "http://ip-api.com/batch",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                items = json.loads(resp.read().decode("utf-8"))
+            if isinstance(items, list):
+                for item in items:
+                    q_ip = str(item.get("query", ""))
+                    if not q_ip:
+                        continue
+                    if item.get("status") == "success":
+                        country = str(item.get("countryCode") or item.get("country") or "Unknown")
+                        city = str(item.get("city") or "-")
+                        asn = str(item.get("as") or "Unknown")
+                        info = {"country": country, "city": city, "asn": asn}
+                    else:
+                        info = {"country": "Unknown", "city": "-", "asn": "Unknown"}
+                    results[q_ip] = info
+                    cache[hash_ip(q_ip)] = info
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            for q_ip in batch:
+                results.setdefault(q_ip, {"country": "Unknown", "city": "-", "asn": "Unknown"})
+
+    if to_query:
+        _save_geoip_cache(cache_path, cache)
+    return results
 
 
 def load_json_lines(path: Path) -> list[dict[str, Any]]:
@@ -274,6 +367,7 @@ def correlate_flows(
     conn_records: list[dict[str, Any]],
     ssh_records: list[dict[str, Any]],
     window_seconds: float = 5.0,
+    enable_geoip: bool = False,
 ) -> pd.DataFrame:
     """Match Zeek flows with Cowrie sessions and engineer metadata features."""
     sessions = build_cowrie_sessions(cowrie_events)
@@ -314,7 +408,7 @@ def correlate_flows(
 
     matched_flows: set[int] = set()
     matched_sessions: set[str] = set()
-    rows: list[dict[str, Any]] = []
+    matched_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
     flow_by_idx = {f["flow_idx"]: f for f in parsed_flows}
 
@@ -323,10 +417,16 @@ def correlate_flows(
             continue
         matched_flows.add(flow_idx)
         matched_sessions.add(sess_id)
+        matched_pairs.append((flow_by_idx[flow_idx], session_by_id[sess_id]))
 
-        flow = flow_by_idx[flow_idx]
-        sess = session_by_id[sess_id]
+    geo_by_ip: dict[str, dict[str, str]] = {}
+    if enable_geoip and matched_pairs:
+        geo_by_ip = lookup_geoip_batch([flow["src_ip"] for flow, _ in matched_pairs])
+
+    rows: list[dict[str, Any]] = []
+    for flow, sess in matched_pairs:
         raw = flow["raw"]
+        geo = geo_by_ip.get(flow["src_ip"], {"country": "Unknown", "city": "-", "asn": "Unknown"})
 
         duration = _safe_float(raw.get("duration"))
         orig_bytes = _safe_int(raw.get("orig_bytes"))
@@ -345,6 +445,9 @@ def correlate_flows(
             {
                 "uid": flow["uid"],
                 "src_ip_hash": hash_ip(flow["src_ip"]),
+                "country": geo["country"],
+                "city": geo["city"],
+                "asn": geo["asn"],
                 "timestamp": iso_ts,
                 "duration": duration,
                 "orig_bytes": orig_bytes,
@@ -401,6 +504,11 @@ def main() -> None:
         default=5.0,
         help="Timestamp proximity window in seconds (default: 5.0).",
     )
+    parser.add_argument(
+        "--no-geoip",
+        action="store_true",
+        help="Disable GeoIP country/ASN enrichment before hashing IPs.",
+    )
 
     args = parser.parse_args()
     cowrie_events = load_json_lines(args.cowrie)
@@ -411,6 +519,7 @@ def main() -> None:
         conn_records=conn_records,
         ssh_records=ssh_records,
         window_seconds=args.window,
+        enable_geoip=not args.no_geoip,
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

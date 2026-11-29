@@ -191,6 +191,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <h2>Top Client HASSH Fingerprints</h2>
       <div id="hassh-bars"></div>
     </div>
+    <div class="card">
+      <h2>Top Attacker Countries (GeoIP)</h2>
+      <div id="country-bars"></div>
+    </div>
   </section>
 
   <section class="card">
@@ -201,6 +205,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <tr>
             <th>Timestamp (UTC)</th>
             <th>Attacker Hash</th>
+            <th>Location</th>
+            <th>ASN</th>
             <th>Classification</th>
             <th>MITRE ATT&amp;CK</th>
             <th>HASSH</th>
@@ -269,14 +275,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const hasshItems = data.top_hassh.map((item) => [item.hassh, item.count]);
         renderBars("hassh-bars", hasshItems, data.total_flows, () => "var(--accent)");
 
+        const countryItems = (data.top_countries || []).map((item) => [item.country, item.count]);
+        renderBars("country-bars", countryItems, data.total_flows, () => "var(--ok)");
+
         const tbody = document.getElementById("flows-body");
         if (!data.recent_flows.length) {
-          tbody.innerHTML = '<tr><td colspan="8" class="subtitle">Waiting for correlated SSH flows...</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="10" class="subtitle">Waiting for correlated SSH flows...</td></tr>';
         } else {
           tbody.innerHTML = data.recent_flows.map((f) => `
             <tr>
               <td>${escapeHtml(f.ts)}</td>
               <td><code>${escapeHtml(f.src_ip_hash_short)}</code></td>
+              <td>${escapeHtml(f.location)}</td>
+              <td><code>${escapeHtml(f.asn)}</code></td>
               <td><span class="badge badge-${escapeHtml(f.label)}">${escapeHtml(f.label)}</span></td>
               <td>${escapeHtml(f.mitre_technique)}</td>
               <td><code>${escapeHtml(f.hassh)}</code></td>
@@ -313,7 +324,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 """
 
 
-def build_dashboard_payload(cowrie_path: Path, zeek_path: Path, limit: int = 50) -> dict[str, Any]:
+def build_dashboard_payload(
+    cowrie_path: Path,
+    zeek_path: Path,
+    limit: int = 50,
+    enable_geoip: bool = True,
+) -> dict[str, Any]:
     """Correlate current Cowrie and Zeek logs into a JSON-serializable dashboard payload."""
     cowrie_events = load_json_lines(cowrie_path) if cowrie_path.exists() else []
     if zeek_path.exists():
@@ -325,7 +341,12 @@ def build_dashboard_payload(cowrie_path: Path, zeek_path: Path, limit: int = 50)
         conn_records = []
         ssh_records = []
 
-    df = correlate_flows(cowrie_events=cowrie_events, conn_records=conn_records, ssh_records=ssh_records)
+    df = correlate_flows(
+        cowrie_events=cowrie_events,
+        conn_records=conn_records,
+        ssh_records=ssh_records,
+        enable_geoip=enable_geoip,
+    )
 
     updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if df.empty:
@@ -339,6 +360,7 @@ def build_dashboard_payload(cowrie_path: Path, zeek_path: Path, limit: int = 50)
                 "Interactive_Exploiter": 0,
             },
             "top_hassh": [],
+            "top_countries": [],
             "recent_flows": [],
             "source_info": {
                 "cowrie": str(cowrie_path),
@@ -357,15 +379,23 @@ def build_dashboard_payload(cowrie_path: Path, zeek_path: Path, limit: int = 50)
     top_hassh_series = df["hassh"].fillna("unknown").value_counts().head(8)
     top_hassh = [{"hassh": str(k), "count": int(v)} for k, v in top_hassh_series.items()]
 
+    top_countries_series = df["country"].fillna("Unknown").value_counts().head(8)
+    top_countries = [{"country": str(k), "count": int(v)} for k, v in top_countries_series.items()]
+
     recent_df = df.sort_values(by="timestamp", ascending=False).head(limit)
     recent_flows = []
     for _, row in recent_df.iterrows():
         ts_str = str(row["timestamp"])
         label = str(row["label"])
+        country = str(row.get("country", "Unknown"))
+        city = str(row.get("city", "-"))
+        location = f"{country} ({city})" if city and city != "-" else country
         recent_flows.append(
             {
                 "ts": ts_str,
                 "src_ip_hash_short": str(row["src_ip_hash"])[:12] + "...",
+                "location": location,
+                "asn": str(row.get("asn", "Unknown")),
                 "label": label,
                 "mitre_technique": MITRE_TECHNIQUE_MAP.get(label, "Unknown"),
                 "hassh": str(row["hassh"]),
@@ -383,6 +413,7 @@ def build_dashboard_payload(cowrie_path: Path, zeek_path: Path, limit: int = 50)
         "unique_hassh": int(df["hassh"].nunique()),
         "class_counts": class_counts,
         "top_hassh": top_hassh,
+        "top_countries": top_countries,
         "recent_flows": recent_flows,
         "source_info": {
             "cowrie": str(cowrie_path),
