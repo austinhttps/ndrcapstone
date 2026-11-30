@@ -38,6 +38,9 @@ OUTPUT_COLUMNS = [
     "resp_pkts",
     "bytes_per_packet",
     "pkt_ratio",
+    "orig_pkt_rate",
+    "byte_asymmetry",
+    "conn_state",
     "hassh",
     "label",
 ]
@@ -437,6 +440,9 @@ def correlate_flows(
         total_pkts = orig_pkts + resp_pkts
         bytes_per_packet = round((orig_bytes + resp_bytes) / total_pkts, 4) if total_pkts > 0 else 0.0
         pkt_ratio = round(orig_pkts / resp_pkts, 4) if resp_pkts > 0 else 0.0
+        orig_pkt_rate = round(orig_pkts / max(duration, 0.001), 4) if orig_pkts > 0 else 0.0
+        byte_asymmetry = round(orig_bytes / (resp_bytes + 1.0), 4)
+        conn_state = str(raw.get("conn_state") or "unknown")
         hassh = hassh_by_uid.get(flow["uid"]) or str(raw.get("hassh") or "unknown")
 
         iso_ts = datetime.fromtimestamp(flow["ts"], tz=timezone.utc).isoformat()
@@ -456,6 +462,9 @@ def correlate_flows(
                 "resp_pkts": resp_pkts,
                 "bytes_per_packet": bytes_per_packet,
                 "pkt_ratio": pkt_ratio,
+                "orig_pkt_rate": orig_pkt_rate,
+                "byte_asymmetry": byte_asymmetry,
+                "conn_state": conn_state,
                 "hassh": hassh,
                 "label": sess["label"],
             }

@@ -122,6 +122,28 @@ def plot_feature_importance(imp_df: pd.DataFrame, out_path: Path, top_n: int = 1
     plt.close(fig)
 
 
+def plot_model_comparison(comp_df: pd.DataFrame, out_path: Path) -> None:
+    """Bar chart comparing baseline classifiers vs. Random Forest (GroupKFold Macro F1)."""
+    fig, ax = plt.subplots(figsize=(7.5, 4.8))
+    colors = sns.color_palette("crest", n_colors=len(comp_df))
+    ax.bar(
+        comp_df["model"],
+        comp_df["group_cv_macro_f1_mean"],
+        yerr=comp_df["group_cv_macro_f1_std"],
+        capsize=5,
+        color=colors,
+        edgecolor="black",
+        linewidth=0.6,
+    )
+    ax.set_ylim(0, 1.1)
+    ax.set_title("Baseline vs. Random Forest (GroupKFold Macro F1)", pad=12, fontweight="bold")
+    ax.set_xlabel("Classifier")
+    ax.set_ylabel("Macro F1-Score")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Generate 300 DPI research paper charts from pipeline outputs."
@@ -143,6 +165,12 @@ def main() -> None:
         type=Path,
         default=Path("output/feature_importance.csv"),
         help="Path to feature importance CSV (default: output/feature_importance.csv).",
+    )
+    parser.add_argument(
+        "--comparison",
+        type=Path,
+        default=Path("output/model_comparison.csv"),
+        help="Path to model comparison CSV (default: output/model_comparison.csv).",
     )
     parser.add_argument(
         "--out-dir",
@@ -170,6 +198,9 @@ def main() -> None:
         "confusion_matrix.png": lambda p: plot_confusion_matrix(cm_df, p),
         "feature_importance.png": lambda p: plot_feature_importance(imp_df, p),
     }
+    if args.comparison.exists():
+        comp_df = pd.read_csv(args.comparison)
+        charts["model_comparison.png"] = lambda p: plot_model_comparison(comp_df, p)
 
     for filename, plot_fn in charts.items():
         target = args.out_dir / filename
