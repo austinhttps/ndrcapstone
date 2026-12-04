@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,7 +23,7 @@ _PIPELINE_DIR = Path(__file__).resolve().parent
 if str(_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(_PIPELINE_DIR))
 
-from correlate_logs import correlate_flows, load_json_lines, load_zeek_records  # noqa: E402
+from correlate_logs import correlate_flows, load_cowrie_records, load_zeek_records  # noqa: E402
 
 MITRE_TECHNIQUE_MAP = {
     "Scanner": "T1595 (Active Scanning)",
@@ -299,6 +300,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
       } catch (err) {
         document.getElementById("source-info").textContent = `Error fetching telemetry: ${err}`;
+      } finally {
+        if (polling) {
+          timer = setTimeout(fetchStats, REFRESH_MS);
+        }
       }
     }
 
@@ -307,17 +312,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("toggle-btn").textContent = polling ? "Pause" : "Resume";
       document.getElementById("live-dot").classList.toggle("paused", !polling);
       document.getElementById("live-status").textContent = polling ? "Live (__REFRESH__s)" : "Paused";
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (polling) {
         fetchStats();
-        timer = setInterval(fetchStats, REFRESH_MS);
-      } else if (timer) {
-        clearInterval(timer);
-        timer = null;
       }
     }
 
     fetchStats();
-    timer = setInterval(fetchStats, REFRESH_MS);
   </script>
 </body>
 </html>
@@ -331,7 +335,13 @@ def build_dashboard_payload(
     enable_geoip: bool = True,
 ) -> dict[str, Any]:
     """Correlate current Cowrie and Zeek logs into a JSON-serializable dashboard payload."""
-    cowrie_events = load_json_lines(cowrie_path) if cowrie_path.exists() else []
+    if cowrie_path.exists():
+        try:
+            cowrie_events = load_cowrie_records(cowrie_path)
+        except FileNotFoundError:
+            cowrie_events = []
+    else:
+        cowrie_events = []
     if zeek_path.exists():
         try:
             conn_records, ssh_records = load_zeek_records(zeek_path, None)
@@ -423,15 +433,37 @@ def build_dashboard_payload(
     }
 
 
+def _path_signature(path: Path) -> tuple[tuple[str, int, int], ...]:
+    """Return a lightweight (name, mtime_ns, size) signature for a file or directory."""
+    if not path.exists():
+        return ()
+    if path.is_file():
+        st = path.stat()
+        return ((str(path), st.st_mtime_ns, st.st_size),)
+    entries: list[tuple[str, int, int]] = []
+    for p in sorted(path.rglob("*")):
+        if p.is_file():
+            st = p.stat()
+            entries.append((str(p), st.st_mtime_ns, st.st_size))
+    return tuple(entries)
+
+
 def create_handler(cowrie_path: Path, zeek_path: Path, refresh_seconds: int) -> type[BaseHTTPRequestHandler]:
     """Create an HTTP request handler bound to the given log paths."""
     html_bytes = DASHBOARD_HTML.replace("__REFRESH__", str(refresh_seconds)).encode("utf-8")
+    cache_lock = threading.Lock()
+    cache_state: dict[str, Any] = {"sig": None, "body": b""}
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             if self.path.startswith("/api/live"):
-                payload = build_dashboard_payload(cowrie_path, zeek_path)
-                body = json.dumps(payload).encode("utf-8")
+                sig = (_path_signature(cowrie_path), _path_signature(zeek_path))
+                with cache_lock:
+                    if cache_state["sig"] != sig:
+                        payload = build_dashboard_payload(cowrie_path, zeek_path)
+                        cache_state["body"] = json.dumps(payload).encode("utf-8")
+                        cache_state["sig"] = sig
+                    body = cache_state["body"]
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))

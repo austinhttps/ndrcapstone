@@ -252,6 +252,22 @@ def _dedupe_by_uid(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return unique
 
 
+def load_cowrie_records(cowrie_path: Path) -> list[dict[str, Any]]:
+    """Load Cowrie events from a single file or all cowrie.json* files in a directory."""
+    if cowrie_path.is_dir():
+        files = sorted(
+            p for p in cowrie_path.iterdir()
+            if p.is_file() and (p.name == "mock_cowrie.json" or p.name.startswith("cowrie.json"))
+        )
+        if not files:
+            raise FileNotFoundError(f"No Cowrie JSON logs found in directory: {cowrie_path}")
+        events: list[dict[str, Any]] = []
+        for f in files:
+            events.extend(load_json_lines(f))
+        return events
+    return load_json_lines(cowrie_path)
+
+
 def load_zeek_records(
     zeek_path: Path, ssh_path: Path | None = None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -520,7 +536,7 @@ def main() -> None:
     )
 
     args = parser.parse_args()
-    cowrie_events = load_json_lines(args.cowrie)
+    cowrie_events = load_cowrie_records(args.cowrie)
     conn_records, ssh_records = load_zeek_records(args.zeek, args.ssh)
 
     df = correlate_flows(
