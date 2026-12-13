@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NDR Live Attack Telemetry &amp; HASSH Dashboard</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="title-block">
+      <h1>NDR &amp; Encrypted Botnet Fingerprinting — Live Telemetry</h1>
+      <div class="subtitle-row">
+        <span class="mode-badge mode-local" id="mode-badge">Local Live</span>
+        <span class="subtitle" id="source-info">Resolving telemetry source...</span>
+      </div>
+    </div>
+    <div class="controls">
+      <span class="pill" title="Telemetry polling status">
+        <span class="dot" id="live-dot" aria-hidden="true"></span>
+        <span id="live-status">Connecting...</span>
+      </span>
+      <span class="pill pill-last-flow" id="last-flow-pill" title="No flows received yet">
+        No flows yet
+      </span>
+      <button type="button" id="toggle-btn" aria-pressed="false">Pause</button>
+      <button type="button" id="refresh-btn">Refresh Now</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="kpis" aria-label="Key telemetry metrics">
+      <article class="card kpi-card">
+        <div class="card-label">Correlated Flows</div>
+        <div class="card-val" id="kpi-total">0</div>
+        <div class="delta-badge delta-neutral" id="kpi-total-delta">0 (24h)</div>
+      </article>
+      <article class="card kpi-card">
+        <div class="card-label">Scanners (T1595)</div>
+        <div class="card-val val-scanner" id="kpi-scanner">0</div>
+        <div class="delta-badge delta-neutral" id="kpi-scanner-delta">0 (24h)</div>
+      </article>
+      <article class="card kpi-card">
+        <div class="card-label">Brute-Force (T1110)</div>
+        <div class="card-val val-brute" id="kpi-brute">0</div>
+        <div class="delta-badge delta-neutral" id="kpi-brute-delta">0 (24h)</div>
+      </article>
+      <article class="card kpi-card">
+        <div class="card-label">Exploiters (T1059)</div>
+        <div class="card-val val-exploit" id="kpi-exploit">0</div>
+        <div class="delta-badge delta-neutral" id="kpi-exploit-delta">0 (24h)</div>
+      </article>
+      <article class="card kpi-card">
+        <div class="card-label">Unique IPs (SHA-256)</div>
+        <div class="card-val" id="kpi-ips">0</div>
+        <div class="delta-badge delta-neutral" id="kpi-ips-delta">0 (24h)</div>
+      </article>
+      <article class="card kpi-card">
+        <div class="card-label">Unique HASSH</div>
+        <div class="card-val" id="kpi-hassh">0</div>
+        <div class="delta-badge delta-neutral" id="kpi-hassh-delta">0 (24h)</div>
+      </article>
+    </section>
+
+    <section class="bento-row bento-2-1" aria-label="Attack activity timeline and class breakdown">
+      <article class="card timeline-card">
+        <div class="card-header">
+          <div>
+            <h2>Attack Activity Over Time</h2>
+            <p class="card-sub" id="timeline-subtitle">Stacked correlated SSH flows by class</p>
+          </div>
+          <div class="legend" aria-label="Attack class legend">
+            <span class="legend-item"><span class="legend-swatch swatch-scanner"></span>Scanner</span>
+            <span class="legend-item"><span class="legend-swatch swatch-brute"></span>Brute-Force</span>
+            <span class="legend-item"><span class="legend-swatch swatch-exploit"></span>Exploiter</span>
+          </div>
+        </div>
+        <div class="timeline-stage" id="timeline-chart">
+          <div class="empty-state">Loading timeline...</div>
+        </div>
+        <div class="chart-tooltip" id="timeline-tooltip" role="status" aria-live="polite" hidden></div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2>Attack Class Distribution</h2>
+            <p class="card-sub">Ground-truth Cowrie behavioral labels</p>
+          </div>
+        </div>
+        <div id="class-bars" class="bar-list"></div>
+      </article>
+    </section>
+
+    <section class="bento-row bento-2-1" aria-label="Encrypted metadata profiles and Zeek connection states">
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2>Encrypted Metadata Profile by Class</h2>
+            <p class="card-sub">Per-class median encrypted flow fingerprints (no payload inspection)</p>
+          </div>
+        </div>
+        <div id="class-profiles" class="profiles-grid"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2>Zeek Connection States</h2>
+            <p class="card-sub">TCP/SSH handshake &amp; termination outcomes</p>
+          </div>
+        </div>
+        <div id="conn-state-bars" class="bar-list"></div>
+      </article>
+    </section>
+
+    <section class="bento-row bento-3" aria-label="HASSH, ASN, and GeoIP analytics">
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2>HASSH &rarr; Behavior Breakdown</h2>
+            <p class="card-sub">Click any HASSH fingerprint to copy</p>
+          </div>
+        </div>
+        <div id="hassh-bars" class="bar-list"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2>Top Attacking ASNs / Networks</h2>
+            <p class="card-sub">Autonomous systems originating correlated sessions</p>
+          </div>
+        </div>
+        <div id="asn-bars" class="bar-list"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h2>Top Attacker Countries</h2>
+            <p class="card-sub">GeoIP country distribution</p>
+          </div>
+        </div>
+        <div id="country-bars" class="bar-list"></div>
+      </article>
+    </section>
+
+    <section class="card table-card" aria-labelledby="recent-flows-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="recent-flows-heading">Recent Correlated Encrypted Flows (Zero Payload Inspection)</h2>
+          <p class="card-sub">Most recent correlated Zeek + Cowrie sessions (hover timestamps and bytes for raw values)</p>
+        </div>
+      </div>
+      <div class="table-wrap" tabindex="0" role="region" aria-labelledby="recent-flows-heading">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Timestamp</th>
+              <th scope="col">Attacker Hash</th>
+              <th scope="col">Location</th>
+              <th scope="col">ASN</th>
+              <th scope="col">Classification</th>
+              <th scope="col">MITRE ATT&amp;CK</th>
+              <th scope="col">State</th>
+              <th scope="col">HASSH</th>
+              <th scope="col" class="num">Duration</th>
+              <th scope="col" class="num">Pkts (Orig / Resp)</th>
+              <th scope="col" class="num">Bytes (Orig / Resp)</th>
+            </tr>
+          </thead>
+          <tbody id="flows-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

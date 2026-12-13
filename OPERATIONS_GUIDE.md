@@ -196,11 +196,15 @@ Visit **`http://127.0.0.1:8501`** (auto-refreshes every 3 seconds).
 ### Dashboard CLI Flags
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--cowrie` | `sample_data/mock_cowrie.json` | Path to Cowrie JSON log file |
+| `--cowrie` | `sample_data/mock_cowrie.json` | Path to Cowrie JSON log file or directory |
 | `--zeek` | `sample_data/mock_conn.log` | Path to Zeek `conn.log` or a directory containing `conn.*` / `ssh.*` logs |
 | `--host` | `127.0.0.1` | Bind address |
 | `--port` | `8501` | HTTP port |
 | `--refresh` | `3` | UI poll interval in seconds |
+| `--export-json` | *(none)* | Export sanitized telemetry JSON snapshot to `PATH` and exit without starting the HTTP server |
+| `--limit` | `50` | Maximum recent correlated flows in payload |
+| `--no-geoip` | `false` | Skip external GeoIP lookups (uses cached entries or `"Unknown"`) |
+| `--pretty` | `false` | Pretty-print `--export-json` output with 2-space indentation |
 
 ---
 
@@ -237,3 +241,34 @@ python pipeline/generate_charts.py --flows output/labeled_flows.csv --out-dir ou
   ```bash
   python -m unittest discover -s tests -v
   ```
+
+---
+
+## 8. Public Static Hosting (Cloudflare Pages & Cloudflare R2)
+
+To publish the dashboard publicly (for example at `https://ndr.austinmirando.com`) without exposing your workstation or overloading the 1 GB EC2 sensor node, export sanitized JSON snapshots locally and upload them to Cloudflare R2 while hosting `web/` on Cloudflare Pages.
+
+1. **Apply R2 CORS policy** (one-time setup):
+   ```bash
+   npx wrangler r2 bucket create ndr-telemetry
+   npx wrangler r2 bucket cors set ndr-telemetry --file deploy/r2_cors.json
+   ```
+2. **Deploy static assets (`web/`) to Cloudflare Pages:**
+   ```bash
+   bash deploy/publish_pages.sh --dry-run
+   bash deploy/publish_pages.sh
+   ```
+   *(Pass `TELEMETRY_URL="https://telemetry.ndr.austinmirando.com/live.json"` to override the endpoint in a temporary staging copy without modifying tracked `web/config.json`.)*
+3. **Export and push a sanitized telemetry snapshot to R2 (`--remote`):**
+   - **Bash (Linux / macOS / Git Bash):**
+     ```bash
+     bash deploy/push_telemetry_r2.sh --dry-run
+     R2_BUCKET=ndr-telemetry bash deploy/push_telemetry_r2.sh
+     ```
+   - **Windows PowerShell:**
+     ```powershell
+     .\deploy\push_telemetry_r2.ps1 -DryRun
+     .\deploy\push_telemetry_r2.ps1 -R2Bucket ndr-telemetry
+     ```
+
+See [`docs/CLOUDFLARE_DEPLOYMENT.md`](docs/CLOUDFLARE_DEPLOYMENT.md) for custom domain setup (`telemetry.ndr.austinmirando.com` and `ndr.austinmirando.com`), `cron` / Windows Task Scheduler automation, and verification commands.

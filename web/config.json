@@ -1,0 +1,5 @@
+{
+  "telemetryUrl": "https://telemetry.ndr.austinmirando.com/live.json",
+  "refreshSeconds": 60,
+  "mode": "static"
+}

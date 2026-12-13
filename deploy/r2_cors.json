@@ -1,0 +1,20 @@
+{
+  "rules": [
+    {
+      "allowed": {
+        "origins": [
+          "https://ndr.austinmirando.com",
+          "http://127.0.0.1:8501",
+          "http://localhost:8501",
+          "http://127.0.0.1:8000",
+          "http://localhost:8000"
+        ],
+        "methods": [
+          "GET",
+          "HEAD"
+        ]
+      },
+      "maxAgeSeconds": 3600
+    }
+  ]
+}
