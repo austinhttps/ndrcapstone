@@ -766,6 +766,256 @@ class TestLiveDashboard(unittest.TestCase):
         styles_css = (root / "web" / "styles.css").read_text(encoding="utf-8")
         self.assertIn("tabular-nums", styles_css)
 
+    def test_ec2_exporter_uses_only_stdlib(self) -> None:
+        import ast
+
+        root = Path(__file__).resolve().parents[1]
+        exporter_path = root / "deploy" / "ec2_export_r2.py"
+        tree = ast.parse(exporter_path.read_text(encoding="utf-8"), filename=str(exporter_path))
+
+        imported_roots: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_roots.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_roots.add(node.module.split(".")[0])
+
+        non_stdlib = imported_roots - sys.stdlib_module_names
+        self.assertEqual(non_stdlib, set(), msg=f"Non-stdlib imports found: {sorted(non_stdlib)}")
+
+    def test_ec2_exporter_parity_with_live_dashboard(self) -> None:
+        import gzip
+        import json
+        import shutil
+        import tempfile
+        from datetime import datetime, timezone
+
+        root = Path(__file__).resolve().parents[1]
+        deploy_dir = str(root / "deploy")
+        if deploy_dir not in sys.path:
+            sys.path.insert(0, deploy_dir)
+
+        import ec2_export_r2  # noqa: E402
+        from live_dashboard import build_dashboard_payload as pandas_build  # noqa: E402
+
+        sample_cowrie = root / "sample_data" / "mock_cowrie.json"
+        sample_zeek = root / "sample_data" / "mock_conn.log"
+
+        expected = pandas_build(sample_cowrie, sample_zeek, limit=50, enable_geoip=False)
+        actual = ec2_export_r2.build_dashboard_payload(
+            sample_cowrie,
+            sample_zeek,
+            limit=50,
+            enable_geoip=False,
+        )
+        # Normalize updated_utc timestamps generated milliseconds apart
+        expected["source_info"]["updated_utc"] = "2026-01-01T00:00:00Z"
+        actual["source_info"]["updated_utc"] = "2026-01-01T00:00:00Z"
+        self.assertEqual(actual, expected)
+
+        # Verify parity on multi-day .gz directory logs + zero raw path leakage in live mode
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cowrie_dir = tmp_dir / "secret_cowrie_dir"
+            zeek_dir = tmp_dir / "secret_zeek_dir" / "2026-12-01"
+            cowrie_dir.mkdir(parents=True)
+            zeek_dir.mkdir(parents=True)
+
+            cowrie_events = [
+                {
+                    "eventid": "cowrie.session.connect",
+                    "session": "s1",
+                    "src_ip": "203.0.113.10",
+                    "timestamp": "2026-12-01T10:00:00Z",
+                },
+                {
+                    "eventid": "cowrie.login.failed",
+                    "session": "s2",
+                    "src_ip": "203.0.113.20",
+                    "timestamp": "2026-12-04T12:00:00Z",
+                },
+            ]
+            with gzip.open(cowrie_dir / "cowrie.json.2026-12-01.gz", "wt", encoding="utf-8") as fh:
+                for ev in cowrie_events:
+                    fh.write(json.dumps(ev) + "\n")
+
+            conn_records = [
+                {
+                    "uid": "C1",
+                    "id.orig_h": "203.0.113.10",
+                    "ts": "2026-12-01T10:00:01Z",
+                    "duration": 1.25,
+                    "orig_bytes": 120,
+                    "resp_bytes": 60,
+                    "orig_pkts": 3,
+                    "resp_pkts": 2,
+                    "conn_state": "SF",
+                },
+                {
+                    "uid": "C2",
+                    "id.orig_h": "203.0.113.20",
+                    "ts": "2026-12-04T12:00:02Z",
+                    "duration": 4.5,
+                    "orig_bytes": 800,
+                    "resp_bytes": 400,
+                    "orig_pkts": 10,
+                    "resp_pkts": 8,
+                    "conn_state": "RSTO",
+                },
+            ]
+            with gzip.open(zeek_dir / "conn.10-00-00.log.gz", "wt", encoding="utf-8") as fh:
+                for rec in conn_records:
+                    fh.write(json.dumps(rec) + "\n")
+
+            ssh_records = [{"uid": "C2", "hassh": "abcdef0123456789abcdef0123456789"}]
+            with gzip.open(zeek_dir / "ssh.10-00-00.log.gz", "wt", encoding="utf-8") as fh:
+                for rec in ssh_records:
+                    fh.write(json.dumps(rec) + "\n")
+
+            fixed_now = datetime(2026, 12, 4, 13, 0, 0, tzinfo=timezone.utc)
+            zeek_root = tmp_dir / "secret_zeek_dir"
+            exp_live = pandas_build(cowrie_dir, zeek_root, limit=50, enable_geoip=False)
+            act_live = ec2_export_r2.build_dashboard_payload(
+                cowrie_dir,
+                zeek_root,
+                limit=50,
+                enable_geoip=False,
+                now_utc=fixed_now,
+            )
+            self.assertEqual(act_live["source_info"]["mode"], "live")
+            self.assertEqual(act_live["timeline"]["granularity"], "day")
+            self.assertEqual(act_live["timeline"], exp_live["timeline"])
+            self.assertEqual(act_live["class_profiles"], exp_live["class_profiles"])
+            self.assertEqual(act_live["conn_states"], exp_live["conn_states"])
+            self.assertEqual(act_live["top_hassh"], exp_live["top_hassh"])
+            self.assertEqual(act_live["recent_flows"], exp_live["recent_flows"])
+
+            raw_json = json.dumps(act_live, allow_nan=False)
+            for forbidden in ("secret_cowrie_dir", "secret_zeek_dir", str(tmp_dir)):
+                self.assertNotIn(forbidden, raw_json)
+
+    def test_ec2_exporter_dry_run_cli_and_sigv4_upload(self) -> None:
+        import json
+        import subprocess
+        import tempfile
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+
+        root = Path(__file__).resolve().parents[1]
+        deploy_dir = str(root / "deploy")
+        if deploy_dir not in sys.path:
+            sys.path.insert(0, deploy_dir)
+
+        import ec2_export_r2  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "live.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(root / "deploy" / "ec2_export_r2.py"),
+                    "--cowrie",
+                    str(root / "sample_data" / "mock_cowrie.json"),
+                    "--zeek",
+                    str(root / "sample_data" / "mock_conn.log"),
+                    "--no-geoip",
+                    "--dry-run",
+                    "--output",
+                    str(out_file),
+                ],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("Dry-run OK:", proc.stdout)
+            exported = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(exported["total_flows"], 30)
+
+        # Deterministic SigV4 header verification
+        body = b'{"total_flows":30}'
+        fixed_dt = datetime(2026, 12, 13, 18, 0, 0, tzinfo=timezone.utc)
+        headers = ec2_export_r2.sign_aws_sigv4_headers(
+            method="PUT",
+            url="https://acct123.r2.cloudflarestorage.com/ndr-telemetry/live.json",
+            body=body,
+            access_key_id="AKIAEXAMPLE",
+            secret_access_key="secret-example-key",
+            now_utc=fixed_dt,
+        )
+        self.assertEqual(headers["x-amz-date"], "20261213T180000Z")
+        self.assertEqual(headers["Cache-Control"], "public, max-age=30")
+        self.assertIn("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261213/auto/s3/aws4_request", headers["Authorization"])
+        self.assertIn("SignedHeaders=cache-control;content-type;host;x-amz-content-sha256;x-amz-date", headers["Authorization"])
+
+        # Mocked R2 PUT upload (no live network)
+        captured: dict[str, object] = {}
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        def _fake_urlopen(req: object, timeout: float = 0.0) -> _FakeResp:
+            captured["url"] = req.full_url  # type: ignore[attr-defined]
+            captured["method"] = req.get_method()  # type: ignore[attr-defined]
+            captured["data"] = req.data  # type: ignore[attr-defined]
+            captured["headers"] = dict(req.header_items())  # type: ignore[attr-defined]
+            captured["timeout"] = timeout
+            return _FakeResp()
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            status = ec2_export_r2.upload_to_r2_sigv4(
+                body,
+                account_id="acct123",
+                access_key_id="AKIAEXAMPLE",
+                secret_access_key="secret-example-key",
+                bucket="ndr-telemetry",
+                object_key="live.json",
+                timeout=10.0,
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(captured["url"], "https://acct123.r2.cloudflarestorage.com/ndr-telemetry/live.json")
+        self.assertEqual(captured["method"], "PUT")
+        self.assertEqual(captured["data"], body)
+        self.assertEqual(captured["timeout"], 10.0)
+        hdrs_lower = {k.lower(): v for k, v in captured["headers"].items()}  # type: ignore[union-attr]
+        self.assertEqual(hdrs_lower["cache-control"], "public, max-age=30")
+        self.assertTrue(hdrs_lower["authorization"].startswith("AWS4-HMAC-SHA256 "))
+
+    def test_install_ec2_r2_timer_script_dry_run(self) -> None:
+        import shutil
+        import subprocess
+
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            self.skipTest("bash not available on PATH")
+
+        root = Path(__file__).resolve().parents[1]
+        script_rel = "deploy/install_ec2_r2_timer.sh"
+
+        syntax = subprocess.run([bash_bin, "-n", script_rel], cwd=str(root), capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+
+        dry = subprocess.run(
+            [bash_bin, script_rel, "--dry-run", "--interval", "5"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+        self.assertIn("ndr-r2-exporter.service", dry.stdout)
+        self.assertIn("ndr-r2-exporter.timer", dry.stdout)
+        self.assertIn("flock -n", dry.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

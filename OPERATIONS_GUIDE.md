@@ -230,7 +230,7 @@ python pipeline/generate_charts.py --flows output/labeled_flows.csv --out-dir ou
 
 ## 7. Operational Best Practices & Troubleshooting
 
-- **Do not run the dashboard or ML training on a 1 GB EC2 instance:** `t2.micro` / `t3.micro` hosts can OOM-kill Zeek or Cowrie when loading `pandas` and parsing growing logs. Always pull logs and run `pipeline/` scripts locally.
+- **Do not run the web server or ML training on a 1 GB EC2 instance:** `t2.micro` / `t3.micro` hosts can OOM-kill Zeek or Cowrie when loading `pandas` (`live_dashboard.py`, `correlate_logs.py`, `train_classifier.py`). Pull logs and run `pipeline/` scripts locally. *(For 24/7 public updates on `ndr.austinmirando.com` without running `pandas` on EC2, use the stdlib-only `deploy/ec2_export_r2.py` + `deploy/install_ec2_r2_timer.sh` documented in [docs/CLOUDFLARE_DEPLOYMENT.md](docs/CLOUDFLARE_DEPLOYMENT.md).)*
 - **Keep secrets and raw logs out of Git:** `.gitignore` already excludes `raw_data/`, `output/`, `*.log`, `*.log.gz`, `cowrie.json*`, and `*.pem`. Always run `git status` before committing.
 - **SSH `Connection timed out` on port `22222`:** Your public IP may have changed. Update the AWS Security Group inbound rule for TCP `22222` to your new `<YOUR_PUBLIC_IP>/32`.
 - **Dashboard shows `0` correlated flows:**

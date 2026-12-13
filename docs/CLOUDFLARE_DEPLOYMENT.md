@@ -6,21 +6,25 @@ Deploy the NDR live attack telemetry dashboard as a zero-build static web app on
 
 ## Architecture & Security Model
 
+Two publishing modes are supported, both feeding the same static **Cloudflare Pages** frontend (`https://ndr.austinmirando.com`) from **Cloudflare R2** (`https://telemetry.ndr.austinmirando.com/live.json`):
+
 ```text
-EC2 Sensor (1 GB RAM) ──scp/rsync──▶ Workstation (Python + Pandas) ──wrangler r2 (--remote)──▶ Cloudflare R2
-  Cowrie + Zeek only                   pipeline/live_dashboard.py                               telemetry.ndr.austinmirando.com/live.json
-                                       --export-json output/live_snapshot.json                        ▲
-                                                                                                      │ HTTPS fetch (CORS)
-                                                                                              Cloudflare Pages (web/)
-                                                                                              ndr.austinmirando.com
+Mode A — 24/7 EC2 Auto-Push (Recommended for Always-On Updates):
+EC2 Sensor (1 GB RAM) ──ec2_export_r2.py (stdlib only, <25 MB RAM)──HTTPS PUT (SigV4, port 443)──▶ Cloudflare R2
+  Cowrie + Zeek + systemd timer (every 5 min)                                                       telemetry.ndr.austinmirando.com/live.json
+                                                                                                         ▲
+Mode B — Workstation Pull + Wrangler Push:                                                               │ HTTPS fetch (CORS)
+EC2 Sensor ──scp/rsync (port 22222)──▶ Workstation (Python + Pandas) ──wrangler r2 (--remote)────────────┘
+                                                                                                 Cloudflare Pages (web/)
+                                                                                                 ndr.austinmirando.com
 ```
 
-- **Zero load on EC2:** Python, `pandas`, GeoIP caching, and Wrangler run exclusively on your workstation (never on the 1 GB RAM `t2.micro` / `t3.micro` sensor node).
+- **Safe for 1 GB RAM EC2:** `deploy/ec2_export_r2.py` uses **only Python's standard library** (zero `pandas`, zero `boto3`, zero Node/Wrangler), opens Cowrie/Zeek logs strictly read-only, and stays under ~25 MB RAM. Heavy ML/charting (`pipeline/train_classifier.py`, `pipeline/generate_charts.py`) still runs only on your workstation.
 - **Public privacy by design:**
   - Attacker IPs are SHA-256 hashed (`src_ip_hash_short`).
   - Decrypted credentials, usernames, passwords, and shell commands are never included.
   - `source_info` is sanitized (`sensor_status`, `mode`, `cowrie_active`, `zeek_active`, `updated_utc`, `last_flow_utc`) with zero raw filesystem paths.
-- **Zero hardcoded secrets:** All deployment scripts (`deploy/publish_pages.sh`, `deploy/push_telemetry_r2.sh`, `deploy/push_telemetry_r2.ps1`) are parameterized via CLI flags and environment variables.
+- **Zero hardcoded secrets & strict isolation:** All deployment scripts (`deploy/ec2_export_r2.py`, `deploy/install_ec2_r2_timer.sh`, `deploy/publish_pages.sh`, `deploy/push_telemetry_r2.sh`, `deploy/push_telemetry_r2.ps1`) read credentials from environment variables or a `chmod 600` file owned by `ubuntu` (unreadable by the `cowrie` honeypot user).
 
 ---
 
@@ -160,9 +164,77 @@ When `raw_data/` is absent, `--dry-run` / `-DryRun` automatically falls back to 
 
 ---
 
-## 4. Scheduled Workstation Sync + Upload
+## 4. 24/7 EC2 Auto-Push to R2 (Recommended for Always-On Updates)
 
-Run log collection and R2 publishing on a schedule from your workstation (never on the 1 GB EC2 node).
+Use `deploy/ec2_export_r2.py` + `deploy/install_ec2_r2_timer.sh` to push `live.json` directly from the EC2 sensor over outbound HTTPS (port `443`, already permitted by UFW) every 5 minutes — even when your local PC is off.
+
+### Step 1: Create a Least-Privilege R2 API Token
+1. In the Cloudflare Dashboard, open **R2 Object Storage** → **Manage R2 API Tokens** → **Create API token**.
+2. Set **Permissions** to **Object Read & Write**.
+3. Under **Specify bucket(s)**, select **Apply to specific buckets only** → `ndr-telemetry`.
+4. Create the token and note the **Access Key ID**, **Secret Access Key**, and your **Account ID** (found in the R2 overview URL/sidebar).
+
+### Step 2: Copy Exporter Scripts to EC2 (SSH Port `22222`)
+```bash
+scp -i /path/to/key.pem -P 22222 \
+  deploy/ec2_export_r2.py \
+  deploy/install_ec2_r2_timer.sh \
+  ubuntu@<EC2_PUBLIC_IP>:~/
+```
+
+### Step 3: Install the `systemd` Timer on EC2
+Sign into EC2 (`ssh -i /path/to/key.pem -p 22222 ubuntu@<EC2_PUBLIC_IP>`) and run the idempotent installer:
+```bash
+sudo bash ~/install_ec2_r2_timer.sh --interval 5
+```
+*(Pass `--no-geoip` if you want to disable external `ip-api.com` lookups on EC2; UFW already allows outbound port `80`/`443` if you keep GeoIP enabled.)*
+
+### Step 4: Populate Credentials & Test
+1. Open `/etc/ndr-exporter/r2.env` (created with `chmod 600` and owned by `ubuntu:ubuntu`, unreadable by `cowrie`):
+   ```bash
+   sudoedit /etc/ndr-exporter/r2.env
+   ```
+   Fill in:
+   ```dotenv
+   R2_ACCOUNT_ID=<your-cloudflare-account-id>
+   R2_ACCESS_KEY_ID=<your-r2-access-key-id>
+   R2_SECRET_ACCESS_KEY=<your-r2-secret-access-key>
+   R2_BUCKET=ndr-telemetry
+   R2_OBJECT_KEY=live.json
+   R2_CACHE_CONTROL=public, max-age=30
+   ```
+2. Run an offline dry-run check first:
+   ```bash
+   sudo -u ubuntu bash -c 'set -a && source /etc/ndr-exporter/r2.env && python3 /opt/ndr-exporter/ec2_export_r2.py --dry-run'
+   ```
+3. Trigger an immediate live upload and inspect logs:
+   ```bash
+   sudo systemctl start ndr-r2-exporter.service
+   systemctl list-timers ndr-r2-exporter.timer --no-pager
+   journalctl -u ndr-r2-exporter.service -n 20 --no-pager
+   ```
+
+### Pausing, Disabling, or Tearing Down
+- **Temporarily pause auto-push:**
+  ```bash
+  sudo systemctl stop ndr-r2-exporter.timer
+  ```
+- **Resume auto-push:**
+  ```bash
+  sudo systemctl start ndr-r2-exporter.timer
+  ```
+- **Uninstall systemd units before tearing down EC2:**
+  ```bash
+  sudo bash ~/install_ec2_r2_timer.sh --uninstall
+  sudo rm -rf /etc/ndr-exporter /opt/ndr-exporter /var/cache/ndr-exporter
+  ```
+  Also revoke the R2 API token in Cloudflare Dashboard (**R2 Object Storage → Manage R2 API Tokens**) when decommissioning the sensor.
+
+---
+
+## 5. Alternative: Scheduled Workstation Sync + Upload
+
+If you prefer keeping the EC2 node completely free of R2 credentials, run log collection and R2 publishing on a schedule from your workstation instead.
 
 ### Option A: Linux / macOS `cron`
 Create a small local wrapper script outside the repo (for example `~/bin/sync_ndr_r2.sh`) that loads your local `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` from a `0600` file, syncs logs over SSH port `22222`, and pushes to R2:
@@ -221,7 +293,7 @@ Register a scheduled task (runs every 2 minutes under your user account, assumin
 
 ---
 
-## 5. Post-Deployment Verification
+## 6. Post-Deployment Verification
 
 1. **Verify Pages `config.json` cache headers:**
    ```bash
