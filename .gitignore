@@ -33,3 +33,6 @@ credentials.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Cloudflare Wrangler local state
+.wrangler/
